@@ -17,12 +17,107 @@ HEADER_ANCHORS = [
     ("disc", ["скидка"]),                      # Скидка
 ]
 
+
+def fallback_preview_text_like_table(path: str, page_index: int, max_rows: int = 8):
+    with pdf.open(path) as f:
+        page = f.pages[page_index - 1]
+        raw = page.extract_text() or ""
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+
+    hdr_idx = find_header_index(lines)
+    if hdr_idx is None:
+        print("Шапка не найдена, первые строки...")
+        for ln in lines[:10]:
+            print(ln)
+        return
+
+    print(f"Строка #{hdr_idx}: {lines[hdr_idx]}")
+    print("\nСтроки после шапки:")
+    after = lines[hdr_idx + 1: hdr_idx + 1 + max_rows]
+    for ln in after:
+        print(ln)
+    rest = max(0, len(lines) - (hdr_idx + 1 + max_rows))
+    if rest:
+        print(f"... и еще {rest} строк")
+
+
+def find_average_coords_columns(hdr_idx, lines):
+    header_line = lines[hdr_idx]
+    anchors = []
+    for label, keys in HEADER_ANCHORS:
+        for w in header_line["words"]:
+            if any(k in norm(w["text"]) for k in keys):
+                anchors.append((label, (w["x0"] + w["x1"]) / 2.0))
+                break
+    anchors.sort(key=lambda t: t[1])
+    labels_order = [lab for lab, _ in anchors]
+    xs = [x for _, x in anchors]
+    return labels_order, xs
+
+
+def build_column_bounds_smart(page, lines, hdr_idx,
+                              n_lines=8, bin_size=2.0, smooth=5,
+                              window=35, margin=3.0):
+    labels_order, xs = find_average_coords_columns(hdr_idx, lines)
+    start = hdr_idx + 1
+    end = min(len(lines), start + n_lines)
+    roi_words = [w for ln in lines[start:end] for w in ln["words"]]
+
+    x_min = min(w["x0"] for w in roi_words)
+    x_max = max(w["x1"] for w in roi_words)
+
+    #гистограмма плотности
+    n_bins = max(1, int((x_max - x_min) / bin_size))
+    hist = [0.0] * n_bins
+
+    # метод для заполнения бинов гистограммы
+    def add_seg(x0, x1, weight=1.0):
+        i0 = max(0, int((x0 - x_min) / bin_size)) # Вычисляем индекс первого бина, в который попадает х0
+        i1 = min(n_bins - 1, int((x1 - x_min) / bin_size)) # Вычисляем индекс последного бина, в который попадает х1
+        for i in range(i0, i1 + 1): # Заполняем бины гистограммы
+            hist[i] += weight
+
+    for w in roi_words:
+        add_seg(w["x0"], w["x1"], weight=(w["x1"] - w["x0"]))
+
+    if smooth > 1:
+        sm = [0.0] * n_bins
+        half = smooth // 2
+        for i in range(n_bins):
+            total = 0.0; cnt = 0
+            for j in range (i - half, i + half + 1):
+                if 0 <= j < n_bins:
+                    total += hist[j]; cnt += 1
+            sm[i] = total / cnt if cnt else 0
+        hist = sm
+
+    mid_bounds = []
+    for i in range (len(xs) - 1):
+        a, b = xs[i], xs[i + 1]
+        lo = max(0, int(((min(a, b) - window) - x_min) / bin_size))
+        hi = min(n_bins - 1, int(((max(a, b) + window) - x_min) / bin_size))
+        core_lo = max(lo, int(((min(a, b)) - x_min) / bin_size))
+        core_hi = min(hi, int(((max(a, b)) - x_min) / bin_size))
+        if core_lo >= core_hi:
+            idx = (core_lo + core_hi) // 2
+        else:
+            idx = min(range(core_lo, core_hi + 1), key=lambda j: hist[j])
+        x_b = x_min + (idx + 0.5) * bin_size
+        mid_bounds.append(x_b)
+
+    # 5) внешние границы по данным (с запасом)
+    left_bound = x_min - margin
+    right_bound = x_max + margin
+    return [left_bound] + mid_bounds + [right_bound], labels_order
+
+
 def norm(s: str) -> str:
 
     s = s.lower().replace("ё", "е")
     s = re.sub(r"[^\w\s-]", " ", s)  # уберём пунктуацию
     s = " ".join(s.split())
     return s
+
 
 def split_poz_and_move_to_name(poz_text: str, name_text: str) -> tuple[str, str]:
     m = re.match(r"^\s*(\d+)\s*(.*)$", poz_text or "")
@@ -39,8 +134,8 @@ def group_words_into_lines(words, y_tol=3.0):
     if not words:
         return []
 
-    words = sorted(words, key=lambda w: (w["top"], w["x0"])) # упорядочиваем слова по вертикали, затем в пределах строки по горизонтали
-                                                             # ?группировка по горизонтальной координате?
+    words = sorted(words, key=lambda w: (w["top"], w["x0"])) # упорядочиваем слова по вертикали,
+                                                             # затем в пределах строки по горизонтали
     lines = []
     cur = {"top": words[0]["top"], "words": []} # берем вертикальную координату первого слова
     for w in words:
@@ -56,6 +151,7 @@ def group_words_into_lines(words, y_tol=3.0):
     lines.append(cur)
     return lines
 
+
 def find_header_line_idx(lines):
     best_i, best_score = None, 0
     for i, ln in enumerate(lines):
@@ -68,8 +164,10 @@ def find_header_line_idx(lines):
             best_i, best_score = i, score
     return best_i if best_score >= 2 else None
 
-def build_column_bounds(header_line):
-    archos = []
+
+def build_column_bounds(hdr_idx, lines):
+    header_line = lines[hdr_idx]
+    anchors = []
     for label, keys in HEADER_ANCHORS:
         found = None
         for w in header_line["words"]:
@@ -78,13 +176,16 @@ def build_column_bounds(header_line):
                 found = w
                 break
         if found:
-            archos.append((label, (found["x0"] + found["x1"]) / 2.0))
-    if len(archos) < 2:
-        return None, None
+            anchors.append((label, (found["x0"] + found["x1"]) / 2.0))
 
-    archos.sort(key=lambda t: t[1])
-    labels_order = [lab for lab, _ in archos]
-    xs = [x for _, x in archos]
+    # if len(anchors) < 2:
+    #     return None, None
+
+    anchors.sort(key=lambda t: t[1])
+
+
+    labels_order = [lab for lab, _ in anchors]
+    xs = [x for _, x in anchors]
 
     bounds = []
 
@@ -101,7 +202,7 @@ def cut_line_into_columns(line_words, bounds):
     for w in line_words:
         x = (w["x0"] + w["x1"]) / 2.0
         for i in range(len(bounds) - 1):
-            if bounds[i] <= x <= bounds[i + 1]:
+            if bounds[i] <= x < bounds[i + 1]:
                 cols[i] = (cols[i] + " " + w["text"].strip())
                 break
     return cols
@@ -144,6 +245,7 @@ def detect_pdf_kind(path: str):
         print(f"стр. {idx:>3}: {kind}{extra}")
     return kinds
 
+
 def preview_text_pages(path: str, kinds, max_lines: int = 20):
     text_page_indexes = [i for (i, k, _) in kinds if k == "text"]
     if not text_page_indexes:
@@ -163,6 +265,7 @@ def preview_text_pages(path: str, kinds, max_lines: int = 20):
                 print(ln)
             if len(lines) > max_lines:
                 print(f"... и ещё {len(lines) - max_lines} строк")
+
 
 def extract_tables_on_page(page):
     tables = page.extract_tables() or []
@@ -202,28 +305,6 @@ def find_header_index(lines):
             return idx
     return None
 
-def fallback_preview_text_like_table(path: str, page_index: int, max_rows: int = 8):
-    with pdf.open(path) as f:
-        page = f.pages[page_index - 1]
-        raw = page.extract_text() or ""
-        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-
-    hdr_idx = find_header_index(lines)
-    if hdr_idx is None:
-        print("Шапка не найдена, первые строки...")
-        for ln in lines[:10]:
-            print(ln)
-        return
-
-    print(f"Строка #{hdr_idx}: {lines[hdr_idx]}")
-    print("\nСтроки после шапки:")
-    after = lines[hdr_idx + 1: hdr_idx + 1 + max_rows]
-    for ln in after:
-        print(ln)
-    rest = max(0, len(lines) - (hdr_idx + 1 + max_rows))
-    if rest:
-        print(f"... и еще {rest} строк")
-
 
 def preview_tables_with_fallback(path: str, kinds, max_rows: int = 5):
     text_page_indexes = [i for (i, k, _) in kinds if k == "text"]
@@ -233,6 +314,8 @@ def preview_tables_with_fallback(path: str, kinds, max_rows: int = 5):
     found_any = False
 
     print("\n=== Поиск таблиц на текстовых страницах ===")
+
+
     with pdf.open(path) as f:
         for i in text_page_indexes:
             page = f.pages[i-1]
@@ -254,6 +337,7 @@ def preview_tables_with_fallback(path: str, kinds, max_rows: int = 5):
     if found_any:
         return
 
+    # Если таблицы не найдены стандартным способом, пытаемся установить границы таблицы
     first_page = text_page_indexes[0]
     with pdf.open(path) as f:
         page = f.pages[first_page - 1]
@@ -263,7 +347,8 @@ def preview_tables_with_fallback(path: str, kinds, max_rows: int = 5):
 
     header_line = lines[hdr_idx]
     print(f"Шапка найдена (строка #{hdr_idx}): {header_line['text']}")
-    bounds, labels = build_column_bounds(header_line)
+
+    bounds, labels = build_column_bounds_smart(page, lines, hdr_idx)
 
     if not bounds:
         print("Не удалось определить границы колонок")
@@ -271,7 +356,8 @@ def preview_tables_with_fallback(path: str, kinds, max_rows: int = 5):
 
     print("Колонки (слева направо):", ", ".join(labels))
     print("\nПредпросмотр строк после шапки:")
-# карта индексов нужных колонок
+
+    # карта индексов нужных колонок
     label_to_idx = {lab: i for i, lab in enumerate(labels)}
     poz_i  = label_to_idx.get("poz")
     name_i = label_to_idx.get("name")
