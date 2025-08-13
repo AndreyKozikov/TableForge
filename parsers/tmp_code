@@ -1,0 +1,139 @@
+# pdf_tables_extract.py
+from pathlib import Path
+import pdfplumber
+import pandas as pd
+from typing import List, Tuple
+
+HEADER_MAP = {
+    "artikul": ["артикул", "код заказа", "код", "поз", "позиция"],
+    "name":    ["наименование", "описание", "товар", "предмет"],
+    "qty":     ["кол-во", "количество", "qty", "количество, шт"],
+    "unit":    ["ед", "ед.", "ед. изм", "ед. измерения", "единица", "unit"],
+}
+TARGET = ["artikul", "name", "qty", "unit"]
+
+def norm_cell(x):
+    if x is None:
+        return ""
+    s = str(x).replace("\xa0", " ")
+    return " ".join(s.split())
+
+def try_extract_tables(page) -> List[List[List[str]]]:
+    # 1) пробуем "по линиям"
+    tables = page.extract_tables(table_settings=dict(
+        vertical_strategy="lines",
+        horizontal_strategy="lines",
+        intersection_tolerance=5,
+        snap_tolerance=3,
+        join_tolerance=3,
+        edge_min_length=3,
+        min_words_vertical=2,
+        min_words_horizontal=1,
+        text_tolerance=2,
+    )) or []
+    if tables:
+        return tables
+    # 2) fallback: по тексту
+    return page.extract_tables(table_settings=dict(
+        vertical_strategy="text",
+        horizontal_strategy="text",
+        text_tolerance=3,
+        snap_tolerance=3,
+        join_tolerance=3,
+    )) or []
+
+def guess_header_and_map(row: List[str]) -> Tuple[List[str], dict]:
+    """Пытаемся понять, какая целевая колонка какая."""
+    cols = [norm_cell(c).lower() for c in row]
+    mapping = {}
+    for tgt, synonyms in HEADER_MAP.items():
+        for i, c in enumerate(cols):
+            if any(word in c for word in synonyms):
+                mapping[i] = tgt
+                break
+    # если что-то не распознали — пусть будет tmp_i, потом дропнем/разрешим вручную
+    used = set(mapping.keys())
+    for i in range(len(cols)):
+        if i not in used:
+            mapping[i] = f"col{i}"
+    mapped_header = [mapping[i] for i in range(len(cols))]
+    return mapped_header, mapping
+
+def table_to_df(tbl: List[List[str]]) -> pd.DataFrame:
+    # чистим пустые/почти пустые строки
+    rows = [[norm_cell(c) for c in row] for row in tbl]
+    rows = [r for r in rows if any(x.strip() for x in r)]
+
+    if not rows:
+        return pd.DataFrame()
+
+    # ищем строку-шапку среди первых 3–5 строк
+    header_idx = 0
+    best_score = -1
+    search_rows = rows[:min(5, len(rows))]
+    for i, r in enumerate(search_rows):
+        score = sum(
+            any(word in norm_cell(c).lower() for word in sum(HEADER_MAP.values(), []))
+            for c in r
+        )
+        if score > best_score:
+            best_score = score
+            header_idx = i
+
+    header_mapped, mapping = guess_header_and_map(rows[header_idx])
+    body = rows[header_idx + 1 :] if header_idx + 1 < len(rows) else []
+
+    df = pd.DataFrame(body, columns=header_mapped)
+
+    # привести к целевым колонкам (создать пустые, если отсутствуют)
+    for col in TARGET:
+        if col not in df.columns:
+            df[col] = ""
+
+    return df[TARGET]
+
+def extract_pdf_tables_to_dfs(path: str) -> List[pd.DataFrame]:
+    out: List[pd.DataFrame] = []
+    with pdfplumber.open(path) as pdf:
+        for pageno, page in enumerate(pdf.pages, start=1):
+            tables = try_extract_tables(page)
+            for ti, tbl in enumerate(tables, start=1):
+                df = table_to_df(tbl)
+                if not df.empty:
+                    df.insert(0, "page", pageno)
+                    df.insert(1, "table", ti)
+                    out.append(df)
+    return out
+
+if __name__ == "__main__":
+    # пример запуска: python pdf_tables_extract.py "../data/example.pdf"
+    import sys
+    base = Path(__file__).resolve().parent.parent  # на каталог выше от parsers/
+    default_path = (base / "data" / "example.pdf").resolve()
+    filename = Path(sys.argv[1]).expanduser() if len(sys.argv) > 1 else default_path
+    filename = filename if filename.is_absolute() else (base / filename)
+    filename = filename.resolve()
+
+    if not filename.exists():
+        print("Файл не найден:", filename)
+        sys.exit(1)
+
+    dfs = extract_pdf_tables_to_dfs(str(filename))
+    if not dfs:
+        print("Таблицы не найдены.")
+        sys.exit(0)
+
+    # печать краткой сводки
+    total_rows = sum(len(df) for df in dfs)
+    print(f"Нашёл таблиц: {len(dfs)}, суммарно строк: {total_rows}")
+    for i, df in enumerate(dfs, 1):
+        print(f"\nТаблица #{i} (page={df['page'].iat[0]}, table={df['table'].iat[0]}):")
+        print(df.head(5).to_string(index=False))
+
+    # (опционально) сохранить все сырые таблицы в один Excel
+    out_xlsx = (base / "out_raw_tables.xlsx")
+    with pd.ExcelWriter(out_xlsx, engine="openpyxl") as xw:
+        for i, df in enumerate(dfs, 1):
+            sheet = f"page{df['page'].iat[0]}_t{df['table'].iat[0]}"
+            df.drop(columns=["page","table"]).to_excel(xw, index=False, sheet_name=sheet)
+    print(f"\nСохранил сырые таблицы в: {out_xlsx}")
