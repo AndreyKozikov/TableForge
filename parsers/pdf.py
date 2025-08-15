@@ -1,34 +1,30 @@
+from operator import truediv
 from pathlib import Path
 import sys
 import re
 import pdfplumber as pdf
 import math
-import matplotlib.pyplot as plt
-
-HEADER_KEYWORDS = ["наименование", "кол-во", "количество", "цена", "валюта", "скидка", "ндс", "ставка", "сумма",
-                   "артикул"]
+import csv
 
 # ключевые метки колонок в ожидаемом порядке (берём простые «якорные» слова)
 HEADER_ANCHORS = [
-    ("poz", ["поз"]),  # Поз
-    ("name", ["наименование"]),  # Наименование
+    ("poz", ["поз", "позиция", "артикул"]),  # Поз
+    ("name", ["наименование", "товар", "товары"]),  # Наименование
     ("pic", ["рис"]),  # Рис
     ("qty", ["кол", "кол-во", "количество"]),  # Кол-во
     ("price", ["цена"]),  # Цена (подойдёт и "Цена за шт.")
     ("curr", ["валюта"]),  # Валюта
     ("disc", ["скидка"]),  # Скидка
-    ("nds", ["ндс", "сумма"])
+    ("other", ["ндс", "сумма", "ставка"])
 ]
 
 
 def histogram_words(page, lines, header,
                     n_lines=15):
-
     start = header["top_idx"]
     end = min(len(lines), header["bottom_idx"] + 1 + n_lines)
     roi_words = [w for ln in lines[start:end] for w in ln["words"]]
     segments = [{"x0": float(w["x0"]), "x1": float(w["x1"])} for w in roi_words]
-
 
     y_min = min(w["top"] for w in roi_words)
     y_max = max(w["bottom"] for w in roi_words)
@@ -55,7 +51,7 @@ def histogram_words(page, lines, header,
         i1 = min(width, int(math.ceil(w["x1"]) - x_left))  # half-open
         for i in range(i0, i1):
             occ[i] += 1
-    occ = [0 if x<=1 else x for x in occ]
+    occ = [0 if x <= 1 else x for x in occ]
 
     zero_bounds = []
     in_zero = False
@@ -81,7 +77,6 @@ def histogram_words(page, lines, header,
     n_cols = len(zero_bounds) - 1
     columns = [[] for _ in range(n_cols)]
 
-
     for line in header["words"]:
         # создаём временный список для одной строки
         row_parts = [""] * n_cols
@@ -101,7 +96,7 @@ def histogram_words(page, lines, header,
 
     for i, column in enumerate(columns):
         columns[i] = (" ".join(column)).strip()
-    return occ, columns
+    return zero_bounds, columns
 
 
 def norm(s: str) -> str:
@@ -133,20 +128,35 @@ def group_words_into_lines(words, y_tol=3.0):
     return lines
 
 
-def find_header_line_idx(lines):
-    best_i, best_score = None, 0
-    for i, ln in enumerate(lines):
-        s = norm(ln["text"])
-        score = 0
+def select_table(table):
+    row = table[0]
+    score = 0
+    for col in row:
+        if col is None:
+            continue
+        s = norm(col)
         for _, keys in HEADER_ANCHORS:
             if any(k in s for k in keys):
                 score += 1
-        if score > best_score:
-            best_i, best_score = i, score
-    if best_score >= 2:
-        return best_i
-    else:
-        return None
+        if score > 2:
+            return True
+    return False
+
+
+def find_header_line_idx(lines):
+        best_i, best_score = None, 0
+        for i, ln in enumerate(lines):
+            s = norm(ln["text"])
+            score = 0
+            for _, keys in HEADER_ANCHORS:
+                if any(k in s for k in keys):
+                    score += 1
+            if score > best_score:
+                best_i, best_score = i, score
+        if best_score >= 2:
+            return best_i
+        else:
+            return None
 
 
 def find_header(hdr_idx: int, lines, page, eps=0.5):
@@ -177,15 +187,29 @@ def find_header(hdr_idx: int, lines, page, eps=0.5):
     return {"words": header_words, "top_idx": start_idx, "bottom_idx": end_idx}
 
 
-def cut_line_into_columns(line_words, bounds):
-    cols = [""] * (len(bounds) - 1)
-    for w in line_words:
-        x = (w["x0"] + w["x1"]) / 2.0
-        for i in range(len(bounds) - 1):
-            if bounds[i] <= x < bounds[i + 1]:
-                cols[i] = (cols[i] + " " + w["text"].strip())
+def cut_line_into_columns(line: dict, bounds: list[float]) -> list[str]:
+    n_cols = max(0, len(bounds) - 1)
+    cols = [""] * n_cols
+    for w in line.get("words", []):
+        xc = (w["x0"] + w["x1"]) / 2.0
+        for i in range(n_cols):
+            if bounds[i] <= xc < bounds[i + 1]:
+                cols[i] = (cols[i] + " " + (w.get("text", "") or "").strip()).strip()
                 break
     return cols
+
+
+def cut_block_into_matrix(lines: list[dict], bounds: list[float],
+                          start_idx: int, end_idx: int | None = None) -> list[list[str]]:
+    if end_idx is None:
+        end_idx = len(lines)
+    end_idx = max(start_idx, min(end_idx, len(lines)))
+
+    rows = []
+    for i in range(start_idx, end_idx):
+        row = cut_line_into_columns(lines[i], bounds)
+        rows.append(row)
+    return rows
 
 
 def detect_pdf_kind(path: str):
@@ -258,7 +282,44 @@ def extract_tables_on_page(page):
         return tables
 
 
-def preview_tables_with_fallback(path: str, kinds, max_rows: int = 5):
+def parse_table_block(page, lines, header: dict, bounds: list[float],
+                      n_rows: int | None = None) -> dict:
+    """
+    Возвращает чистые «сырые» данные после шапки:
+      {
+        "bounds": [...],
+        "start_idx": int,
+        "end_idx": int,
+        "raw_rows": [ [col0, col1, ...], ... ]
+      }
+    """
+    start = header["bottom_idx"] + 1
+    end = len(lines) if n_rows is None else min(len(lines), start + n_rows)
+
+    raw_rows = cut_block_into_matrix(lines, bounds, start, end)
+    return {
+        "bounds": bounds[:],
+        "start_idx": start,
+        "end_idx": end,
+        "raw_rows": raw_rows,
+    }
+
+
+def normalize_table(table):
+    for i, row in enumerate(table):
+        for j, col in enumerate(row):
+            if col is None:
+                row[j] = ""
+                continue
+                # Оставляем только буквы, цифры, пробелы и подчёркивания
+            cleaned_col = re.sub(r'[^\w\s]', '', col, flags=re.UNICODE)
+            # Нормализуем пробелы
+            cleaned_col = re.sub(r'\s+', ' ', cleaned_col, flags=re.UNICODE).strip()
+            row[j] = cleaned_col
+        table[i] = row
+    return table
+
+def parsing_tables(path: str, kinds, max_rows: int = 5):
     text_page_indexes = [i for (i, k, _) in kinds if k == "text"]
     if not text_page_indexes:
         print("\n(Текстовых страниц нет — искать таблицы бессмысленно)")
@@ -271,19 +332,19 @@ def preview_tables_with_fallback(path: str, kinds, max_rows: int = 5):
         for i in text_page_indexes:
             page = f.pages[i - 1]
             tables = extract_tables_on_page(page) or []
+            for i, table in enumerate(tables):
+                table = normalize_table(table)
+
+                if select_table(table):
+                    script_dir = Path(__file__).resolve().parent
+                    project_dir = script_dir.parent  # ← на каталог выше
+                    filename = (project_dir / "data" / f"example_table{1}.csv").resolve()
+                    write_to_csv(filename, table)
+
             if not tables:
                 continue
 
             found_any = True
-            print(f"стр. {i}: найдено таблиц — {len(tables)}")
-            t = tables[0]
-            print("\nПредпросмотр первой таблицы (первые строки):")
-            for row in t[:max_rows]:
-                cells = [(c or "").replace("\n", " ").strip() for c in row]
-                print(" | ".join(cells))
-            if len(tables) > max_rows:
-                print(f"... и ещё {len(t) - max_rows} строк в этой таблице")
-                break
 
     if found_any:
         return
@@ -294,16 +355,27 @@ def preview_tables_with_fallback(path: str, kinds, max_rows: int = 5):
         page = f.pages[first_page - 1]
         words = page.extract_words(use_text_flow=True, keep_blank_chars=False) or []
         lines = group_words_into_lines(words, y_tol=3.0)
-    hdr_idx = find_header_line_idx(lines)
-    header_line = find_header(hdr_idx, lines, page)
-    bounds, labels = histogram_words(page, lines, header_line, n_lines=30)
+        hdr_idx = find_header_line_idx(lines)
+        header = find_header(hdr_idx, lines, page)
+        bounds, labels = histogram_words(page, lines, header, n_lines=30)
+        if not bounds:
+            print("Не удалось определить границы колонок")
+            return
+        raw_rows = [labels]
+        for i in text_page_indexes:
+            page = f.pages[i-1]
+            words = page.extract_words(use_text_flow=True, keep_blank_chars=False) or []
+            lines = group_words_into_lines(words, y_tol=3.0)
+            result = parse_table_block(page, lines, header, bounds, n_rows=None)
+            raw_rows += result["raw_rows"]
+        print(raw_rows)
+    return raw_rows
 
-    if not bounds:
-        print("Не удалось определить границы колонок")
-        return
-
-    print("Колонки (слева направо):", ", ".join(labels))
-
+def write_to_csv(path: str, df):
+    print(df)
+    with open(path, "w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerows(df)
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
@@ -314,4 +386,7 @@ if __name__ == "__main__":
         filename = sys.argv[1]
 
     kinds = detect_pdf_kind(filename)
-    preview_tables_with_fallback(filename, kinds)
+    df = parsing_tables(filename, kinds)
+    print(df)
+    outputfile = (project_dir / "data" / "example.csv").resolve()
+    write_to_csv(outputfile, df)
